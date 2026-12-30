@@ -1,5 +1,5 @@
 """캐시 재사용 정책, 묶음 단위 교체, 변경 기록, 해제 시차 분석."""
-import csv, os, sys, tempfile, time, unittest
+import csv, io, os, sys, tempfile, time, unittest
 from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "pipeline"))
@@ -75,7 +75,9 @@ class ClientRefreshTest(unittest.TestCase):
 
     def test_failed_refetch_keeps_old_cache(self):
         with tempfile.TemporaryDirectory() as d:
-            self.run_fetch(d, {("AptTrade", "11680", 1): xml([deal()])}, "2026-08")
+            r = {("AptTrade", "11680", 1): xml([deal()])}
+            self.run_fetch(d, r, "2026-08")
+            self.run_fetch(d, r, "2026-08", cached_days_ago=0)  # 캐시 시각을 실제 시계가 아니라 NOW 로 고정한다
             c = molit.Client("K", cache_dir=d, policy=molit.RefreshPolicy(now=NOW + 3 * DAY), getter=lambda u: xml([], code="22"))
             with self.assertRaises(RuntimeError):
                 list(c.items(molit.TRADE, "11680", "2026-08"))
@@ -102,3 +104,91 @@ class CancelLagTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GATEWAY_LIMIT = (b"<OpenAPI_ServiceResponse><cmmMsgHeader><errMsg>SERVICE ERROR</errMsg>"
+                 b"<returnAuthMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</returnAuthMsg>"
+                 b"<returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>")
+
+
+class ApiErrorTest(unittest.TestCase):
+    def test_gateway_error_format_is_named_and_fatal(self):
+        """한도 초과는 resultCode 없이 온다. 예전에는 'API error None: None'으로만 찍혔다."""
+        with self.assertRaises(molit.ApiError) as cm:
+            molit.parse(GATEWAY_LIMIT)
+        self.assertEqual(cm.exception.code, "22")
+        self.assertTrue(cm.exception.fatal)
+        self.assertIn("LIMITED_NUMBER_OF_SERVICE_REQUESTS", str(cm.exception))
+
+    def test_non_xml_and_ordinary_errors_are_not_fatal(self):
+        with self.assertRaises(molit.ApiError) as cm:
+            molit.parse(b"<html>502 Bad Gateway")
+        self.assertIn("502 Bad Gateway", str(cm.exception))
+        self.assertFalse(cm.exception.fatal)
+        with self.assertRaises(molit.ApiError) as cm:
+            molit.parse(xml([], code="04"))
+        self.assertFalse(cm.exception.fatal)
+
+
+class PrefetchTest(unittest.TestCase):
+    MONTHS = ["2026-07", "2026-08"]
+
+    def client(self, d, getter):
+        return molit.Client("K", cache_dir=d, policy=molit.RefreshPolicy(now=NOW), getter=getter)
+
+    def test_units_query_shared_code_once(self):
+        # 제물포구(28125)는 옛 중구(28110)·동구(28140)가 함께 조회한다
+        u = molit.units(["28110", "28140"], ["2026-08"])
+        self.assertEqual(len(u), len(set(u)))
+        self.assertEqual(sorted({q for _, q, _ in u}), ["28125", "28155"])
+        self.assertEqual(len(u), 4)  # 두 코드 × 매매·전월세
+
+    def test_parallel_prefetch_then_fetch_reads_cache_only(self):
+        g = FakeGetter({("AptTrade", "11680", 1): xml([deal()])})
+        with tempfile.TemporaryDirectory() as d:
+            c = self.client(d, g)
+            st = molit.prefetch(c, ["11680", "11650"], self.MONTHS, workers=4, log=io.StringIO())
+            self.assertEqual(st, {"todo": 8, "done": 8})  # 2지역 × 2개월 × 2 API
+            before = len(g.urls)
+            molit.fetch(c, ["11680", "11650"], self.MONTHS, os.path.join(d, "out"))
+            self.assertEqual(len(g.urls), before)  # 집계 단계는 API를 부르지 않는다
+            self.assertEqual(molit.prefetch(c, ["11680", "11650"], self.MONTHS), {"todo": 0, "done": 0})
+
+    def test_budget_exhausted_is_incomplete_and_next_run_resumes(self):
+        g = FakeGetter({})
+        ticks = iter(range(1000))
+        with tempfile.TemporaryDirectory() as d:
+            c = self.client(d, g)
+            with self.assertRaises(molit.Incomplete):  # 시계가 호출마다 1초씩 간다: 예산 3초면 몇 묶음만 받는다
+                molit.prefetch(c, ["11680", "11650"], self.MONTHS, workers=1, budget_sec=3,
+                               clock=lambda: next(ticks), log=io.StringIO())
+            got = len(g.urls)
+            self.assertTrue(0 < got < 8)
+            st = molit.prefetch(self.client(d, g), ["11680", "11650"], self.MONTHS, workers=2, log=io.StringIO())
+            self.assertEqual(st["done"], 8 - got)  # 받은 묶음은 다시 받지 않는다
+            self.assertEqual(len(g.urls), 8)
+
+    def test_quota_error_stops_remaining_units(self):
+        calls = []
+
+        def getter(url):
+            calls.append(url)
+            return xml([]) if len(calls) <= 2 else GATEWAY_LIMIT
+
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(molit.ApiError) as cm:
+                molit.prefetch(self.client(d, getter), ["11680", "11650"], self.MONTHS, workers=1, log=io.StringIO())
+            self.assertEqual(cm.exception.code, "22")
+            self.assertEqual(len(calls), 3)  # 한도 초과를 본 뒤로는 부르지 않는다
+            self.assertEqual(len([f for _, _, fs in os.walk(d) for f in fs if f.endswith(".xml")]), 2)  # 받은 2묶음은 남는다
+
+    def test_one_failing_unit_does_not_discard_the_rest(self):
+        def getter(url):
+            if "LAWD_CD=11650" in url and "AptRent" in url and "DEAL_YMD=202608" in url:
+                raise OSError("HTTP Error 500")
+            return xml([])
+
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(RuntimeError, "수집 실패 1묶음.*AptRent 11650 2026-08"):
+                molit.prefetch(self.client(d, getter), ["11680", "11650"], self.MONTHS, workers=4, log=io.StringIO())
+            self.assertEqual(len([f for _, _, fs in os.walk(d) for f in fs if f.endswith(".xml")]), 7)

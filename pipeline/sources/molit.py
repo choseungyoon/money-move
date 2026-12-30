@@ -24,6 +24,10 @@
         옛 중구·동구 사이에 같은 이름의 법정동이 없어 깔끔하게 나뉜다. 모르는 이름이 오면 에러.
   - 응답 XML을 data/raw/molit 에 캐시하고, 계약월의 나이에 따라 다시 받는 주기를 달리한다(RefreshPolicy).
     공공데이터포털 API는 무료지만 일일 호출 한도가 있고, 전체 재수집은 시간이 오래 걸린다.
+  - 수집은 두 단계다. prefetch()가 낡았거나 없는 묶음을 병렬로 받아 캐시에 쓰고, fetch()는 캐시만 읽어 집계한다.
+    GitHub Actions(미국)에서는 호출 1회가 약 2초라 전 기간(약 9,000회)을 차례로 받으면 5시간이 넘는다
+    (2026-10~12 daily-real 이 90분 제한에 걸려 58번 모두 취소됐고, 캐시는 성공해야 저장돼 매번 처음부터 받았다).
+    시간 예산을 넘으면 Incomplete 로 끝내고, 받은 만큼은 캐시에 남아 다음 실행이 이어받는다. 덜 받은 채로 집계하지 않는다.
   - 다시 받을 때마다 이전 응답과 비교한 변경 건수를 molit_changes.csv 에 남긴다(cancel_lag.py가 분석).
   - 출력 CSV는 (ym, code) 묶음 단위로 교체한다. 다시 받은 묶음의 기존 행은 모두 지우고 새로 쓴다.
     행 단위로 덮어쓰면, 다시 받았을 때 사라진 단지(계약 해제 등)의 옛 행이 남아 순위에 계속 나온다.
@@ -31,7 +35,8 @@
     aptSeq(단지 일련번호)는 전월세 응답에만 있고 매매 응답에는 없다(2026-10 molit-probe 확인).
     aptSeq를 쓰면 같은 단지가 매매·전월세에서 서로 다른 단지가 되므로 두 API 모두 조합 키를 쓴다.
 """
-import csv, os, sys, time, urllib.parse, urllib.request
+import csv, os, sys, threading, time, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 
@@ -74,12 +79,35 @@ def http_get(url, retries=4):
             time.sleep(2 ** (k + 1))
 
 
+class ApiError(RuntimeError):
+    """API가 오류를 돌려줬다. fatal 이면 다시 불러도 같은 오류(일일 한도 초과, 키·권한 문제)라 수집을 멈춘다."""
+    # 공공데이터포털 공통 오류 코드: 12 서비스 없음, 20 접근 거부, 21 키 일시 정지, 22 일일 호출 한도 초과,
+    # 30 등록되지 않은 키, 31 활용 기간 만료, 32 등록되지 않은 IP, 33 서명되지 않은 호출
+    FATAL = {"12", "20", "21", "22", "30", "31", "32", "33"}
+
+    def __init__(self, code, msg):
+        super().__init__(f"API error {code}: {msg}")
+        self.code, self.fatal = code, code in self.FATAL
+
+
+class Incomplete(RuntimeError):
+    """시간 예산 안에 다 받지 못했다. 받은 만큼은 캐시에 남아 다음 실행이 이어받는다."""
+
+
 def parse(xml_bytes):
-    """응답 XML → (items, totalCount). 오류 코드면 예외."""
-    root = ET.fromstring(xml_bytes)
+    """응답 XML → (items, totalCount). 오류 코드면 예외.
+    정상 응답은 <resultCode>, 게이트웨이 오류(한도 초과 등)는 <returnReasonCode>·<returnAuthMsg> 로 온다."""
+    snippet = xml_bytes[:200].decode("utf-8", "replace").replace("\n", " ")
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        raise ApiError(None, f"XML이 아닌 응답: {snippet}") from None
     code = root.findtext(".//resultCode")
+    if code is None:
+        code = root.findtext(".//returnReasonCode")
+        raise ApiError(code, root.findtext(".//returnAuthMsg") or root.findtext(".//errMsg") or f"알 수 없는 응답: {snippet}")
     if code not in ("00", "000"):
-        raise RuntimeError(f"API error {code}: {root.findtext('.//resultMsg')}")
+        raise ApiError(code, root.findtext('.//resultMsg'))
     items = [{c.tag: (c.text or "").strip() for c in it} for it in root.findall(".//item")]
     return items, int(root.findtext(".//totalCount") or 0)
 
@@ -159,6 +187,7 @@ class Client:
         self.key, self.cache_dir, self.policy, self.force, self.get = key, cache_dir, policy, set(force_months), getter
         self.change_log = change_log
         self.calls = self.cache_hits = 0
+        self._lock = threading.Lock()  # prefetch 가 여러 스레드에서 부른다: 횟수와 변경 기록 파일을 지킨다
 
     def _paths(self, path, lawd, ymd):
         d = os.path.join(self.cache_dir, path.split("/")[0])
@@ -188,7 +217,8 @@ class Client:
             q = urllib.parse.urlencode({"serviceKey": self.key, "LAWD_CD": lawd, "DEAL_YMD": ymd,
                                         "pageNo": page, "numOfRows": PAGE})
             body = self.get(f"{BASE}/{path}?{q}")
-            self.calls += 1
+            with self._lock:
+                self.calls += 1
             _, total = parse(body)  # 오류 응답이면 여기서 예외: 캐시를 건드리지 않는다
             bodies.append(body)
             if page * PAGE >= total:
@@ -203,7 +233,8 @@ class Client:
             return
         d, page_path = self._paths(path, lawd, ymd)
         if self._use_cache(ym, page_path):
-            self.cache_hits += 1
+            with self._lock:
+                self.cache_hits += 1
             yield from self._read_cached(page_path)
             return
         old = self._read_cached(page_path)
@@ -219,8 +250,15 @@ class Client:
             os.remove(page_path(k)); k += 1
         new = [it for body in bodies for it in parse(body)[0]]
         if old is not None and self.change_log:
-            self._log(path, lawd, ym, old, new)
+            with self._lock:
+                self._log(path, lawd, ym, old, new)
         yield from new
+
+    def stale(self, path, lawd, ym):
+        """이 묶음을 API에서 (다시) 받아야 하는가."""
+        if not self.cache_dir:
+            return True
+        return not self._use_cache(ym, self._paths(path, lawd, ym.replace("-", ""))[1])
 
     def _log(self, path, lawd, ym, old, new):
         c = diff_items(old, new)
@@ -303,6 +341,68 @@ def merge_write(path, header, new_rows, fetched, part=("ym", "code")):
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f); w.writerow(header)
         w.writerows(sorted(rows, key=lambda r: [r[i] for i in idx]))
+
+
+def units(codes, months):
+    """조회할 (API, LAWD_CD, 월) 묶음. 제물포구(28125)처럼 두 지역이 함께 쓰는 코드는 한 번만 넣는다."""
+    seen = {}
+    for code in codes:
+        for ym in months:
+            for q in QUERY_CODES.get(code, [code]):
+                for path in (TRADE, RENT):
+                    seen[(path, q, ym)] = None
+    return list(seen)
+
+
+def prefetch(client, codes, months, workers=8, budget_sec=None, clock=time.monotonic, log=sys.stderr):
+    """낡았거나 없는 묶음을 병렬로 받아 캐시에 쓴다. 그 뒤 fetch()는 캐시만 읽는다.
+
+    반환: {"todo": 받아야 했던 묶음 수, "done": 받은 수}
+    예외: 시간 예산(budget_sec)을 넘겨 남은 묶음이 있으면 Incomplete,
+          한도 초과·키 문제(ApiError.fatal)면 남은 묶음을 건너뛰고 그 오류, 그 밖의 오류는 끝까지 돈 뒤 첫 오류.
+    어느 경우든 받은 묶음은 캐시에 남는다.
+    """
+    todo = [u for u in units(codes, months) if client.stale(*u)]
+    start = clock()
+    deadline = start + budget_sec if budget_sec else None
+    stop = threading.Event()
+    done, left, errors = [0], [0], []
+    lock = threading.Lock()
+
+    def work(u):
+        if stop.is_set() or (deadline is not None and clock() >= deadline):
+            with lock:
+                left[0] += 1
+            return
+        try:
+            for _ in client.items(*u):  # 끝까지 읽어야 받아서 캐시에 쓴다
+                pass
+        except Exception as e:  # noqa: BLE001 - 한 묶음의 실패가 다른 묶음의 진행을 버리지 않게 모은다
+            if getattr(e, "fatal", False):
+                stop.set()
+            with lock:
+                errors.append((u, e))
+            return
+        with lock:
+            done[0] += 1
+            if done[0] % 200 == 0:
+                t = clock() - start
+                print(f"  선수집 {done[0]}/{len(todo)}묶음, {t / 60:.1f}분, API 호출 {client.calls}회", file=log)
+
+    if todo:
+        print(f"국토부 선수집: {len(todo)}묶음을 {workers}개씩 동시에 받습니다.", file=log)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            list(ex.map(work, todo))
+    fatal = [e for _, e in errors if getattr(e, "fatal", False)]
+    if fatal:
+        raise fatal[0]
+    if errors:
+        (path, lawd, ym), e = errors[0]
+        raise RuntimeError(f"국토부 수집 실패 {len(errors)}묶음(받은 {done[0]}묶음은 캐시에 남음). "
+                           f"첫 오류: {path.split('/')[0]} {lawd} {ym}: {type(e).__name__}: {e}") from e
+    if left[0]:
+        raise Incomplete(f"{len(todo)}묶음 중 {done[0]}묶음을 받고 {left[0]}묶음이 남았습니다(시간 예산 {budget_sec / 60:.0f}분).")
+    return {"todo": len(todo), "done": done[0]}
 
 
 def fetch(client, codes, months, out_dir):

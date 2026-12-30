@@ -24,6 +24,9 @@ ROOT = os.path.join(HERE, "..")
 sys.path.insert(0, HERE)
 
 
+EX_INCOMPLETE = 75  # 수집을 시간 예산 안에 못 끝냄(sysexits.h 의 EX_TEMPFAIL): 실패가 아니라 '이어받기 필요'
+
+
 def months(a, b):
     y, m = map(int, a.split("-")); out = []
     while f"{y}-{m:02d}" <= b:
@@ -101,6 +104,9 @@ def main():
     # 국토부는 계약월 기준이라 당월도 일부 들어온다(신고기한 30일이라 적다 → 화면에 '잠정' 표시).
     ap.add_argument("--to", dest="end", default=date.today().strftime("%Y-%m"))
     ap.add_argument("--refresh-all", action="store_true", help="캐시를 무시하고 요청 기간 전체를 다시 받는다")
+    ap.add_argument("--workers", type=int, default=8, help="국토부 API 동시 호출 수")
+    ap.add_argument("--budget-minutes", type=float,
+                    help=f"국토부 수집 시간 예산. 넘으면 받은 만큼 캐시에 남기고 종료 코드 {EX_INCOMPLETE}로 끝낸다(다음 실행이 이어받는다)")
     a = ap.parse_args()
     load_dotenv()
     if a.mode == "mdis":
@@ -125,6 +131,12 @@ def main():
         # 캐시 재사용 정책: 계약월이 오늘로부터 몇 개월 전인지에 따라 다시 받는 주기가 다르다(molit.RefreshPolicy)
         client = molit.Client(key, cache_dir=os.path.join(raw, "molit"), policy=molit.RefreshPolicy(),
                               force_months=ms if a.refresh_all else (), change_log=os.path.join(raw, "molit_changes.csv"))
+        try:  # 낡았거나 없는 묶음을 병렬로 먼저 받는다. 덜 받은 채로는 집계하지 않는다
+            molit.prefetch(client, codes, ms, workers=a.workers,
+                           budget_sec=a.budget_minutes * 60 if a.budget_minutes else None)
+        except molit.Incomplete as e:
+            print(f"국토부 수집 미완료: {e} 다시 실행하면 이어받습니다.", file=sys.stderr)
+            sys.exit(EX_INCOMPLETE)
         calls = molit.fetch(client, codes, ms, interim)
         print(f"국토부 API 호출 {calls}회, 캐시 재사용 {client.cache_hits}묶음. 변경 기록: data/raw/molit_changes.csv")
         # 부동산원·MDIS는 수동 다운로드 자료다. 새 파일이 없으면 기존 중간 테이블을 그대로 쓴다.

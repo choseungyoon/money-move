@@ -1,14 +1,21 @@
 name: daily-real
 
 # 매일 국토부 실거래를 받아 보유 범위(data/coverage.json)를 갱신한다.
-#  - 캐시(data/raw/molit, 약 1.3GB)는 actions/cache 에 둔다. 주 단위 키로 저장해 캐시가 쌓이지 않게 한다.
+#  - 캐시(data/raw/molit, 약 1.3GB)는 actions/cache 에 둔다.
 #    캐시가 복원되면 molit.RefreshPolicy 가 최근 달만 다시 받아 호출이 수백 회로 끝난다.
-#    복원에 실패하면 전 기간(약 8,300회)을 받으므로 공공데이터포털 일일 한도를 넘지 않는지 로그를 본다.
+#  - 캐시는 성공·실패·미완료에 상관없이 저장한다(restore 와 save 를 나눴다).
+#    예전에는 성공해야만 저장됐다. 미국 러너에서는 호출 1회가 약 2초라 전 기간(약 9,000회)을 차례로 받으면
+#    5시간이 넘는데 제한은 90분이었다. 그래서 2026-10~12 에 58번 모두 취소됐고 매번 빈 캐시에서 다시 시작했다.
+#    지금은 병렬로 받고(--workers), 시간 예산(--budget-minutes)을 넘으면 받은 만큼 저장한 뒤 다음 실행이 이어받는다.
+#    덜 받은 채로는 집계·커밋하지 않는다(run.py 종료 코드 75).
+#  - 캐시 키는 실행마다 새로 만든다(같은 키는 덮어쓸 수 없다). 오래된 캐시는 마지막 단계에서 지운다.
 #  - R-ONE·MDIS 원자료는 커밋되지 않으므로 커밋된 집계(data/reb, data/mdis)를 쓴다(run.py 가 알아서 고른다).
 #  - dist/ 와 data/flows.json 은 커밋 금지다. 화면은 로컬에서 빌드하거나 따로 배포한다.
 #    여기서 빌드까지 돌리는 이유는 coverage.json 이 build_flows 의 결과물이고, 빌드가 깨지는지도 함께 보기 때문이다.
-#  - coverage.json 을 push 해도 github.token 으로는 다른 워크플로가 트리거되지 않는다.
-#    check-updates 는 매일 00:13 UTC 에 돌므로(이 작업보다 약 2시간 30분 뒤) 그때 알림이 갱신된다.
+#  - coverage.json 을 github.token 으로 push 하면 다른 워크플로의 push 트리거가 걸리지 않는다.
+#    그래서 커밋한 뒤 check-updates 를 직접 실행해 알림 이슈를 바로 갱신한다.
+#  - 저장소에 60일간 커밋이 없으면 GitHub 가 예약 실행을 끈다(2026-12-10 에 실제로 꺼졌다).
+#    이 작업이 매일 coverage.json 의 built_at 을 커밋하므로, 정상으로 도는 한 다시 꺼지지 않는다.
 on:
   schedule:
     - cron: "40 21 * * *"   # KST 06:40
@@ -18,9 +25,18 @@ on:
         description: "수집 시작 월 (YYYY-MM). 비우면 2023-01"
         required: false
         default: "2023-01"
+      budget:
+        description: "국토부 수집 시간 예산(분). 넘으면 받은 만큼 저장하고 끝낸다"
+        required: false
+        default: "75"
+      workers:
+        description: "국토부 API 동시 호출 수"
+        required: false
+        default: "8"
 
 permissions:
   contents: write
+  actions: write   # 오래된 캐시 삭제, check-updates 실행
 
 concurrency:
   group: daily-real
@@ -29,25 +45,65 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - id: wk
-        run: echo "w=$(date -u +%Y-W%V)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
-          path: data/raw/molit
-          key: molit-${{ steps.wk.outputs.w }}
+          path: |
+            data/raw/molit
+            data/raw/molit_changes.csv
+          key: molit-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: molit-
       - name: 실거래 수집·빌드
+        id: real
         env:
           MOLIT_KEY: ${{ secrets.MOLIT_KEY }}
           KOSIS_KEY: ${{ secrets.KOSIS_KEY }}
-        run: python pipeline/run.py real --from "${{ github.event.inputs.from || '2023-01' }}"
+        run: |
+          set +e
+          python pipeline/run.py real --from "${{ github.event.inputs.from || '2023-01' }}" \
+            --budget-minutes "${{ github.event.inputs.budget || '75' }}" --workers "${{ github.event.inputs.workers || '8' }}"
+          code=$?
+          if [ "$code" -eq 75 ]; then
+            echo "incomplete=true" >> "$GITHUB_OUTPUT"
+            echo "::warning title=수집 미완료::시간 예산 안에 다 받지 못했습니다. 받은 만큼 캐시에 저장하고, 다음 실행이 이어받습니다."
+            exit 0
+          fi
+          exit "$code"
+      - name: 캐시에 넣을 자료가 있는지
+        id: has
+        if: always()
+        run: |
+          n=$(find data/raw/molit -name '*.xml' 2>/dev/null | wc -l)
+          echo "캐시 파일 $n개"
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+      - name: 캐시 저장 (성공·실패·미완료 모두)
+        if: always() && steps.has.outputs.n != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/raw/molit
+            data/raw/molit_changes.csv
+          key: molit-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: 결과 요약
+        if: steps.real.outputs.incomplete != 'true'
+        run: |
+          python - <<'PY'
+          import json
+          m = json.load(open("data/flows.json", encoding="utf-8"))["meta"]
+          c = json.load(open("data/coverage.json", encoding="utf-8"))
+          est, sh, mv = m["od_estimated"], m["share_src"], m["move_src"]
+          print(f"::notice title=보유 범위::{json.dumps(c, ensure_ascii=False)}")
+          print(f"::notice title=빌드::{m['months'][0]}~{m['months'][-1]} {len(m['months'])}개월, 잠정 {m['provisional']}, "
+                f"인구이동 추정 {est[0] + '~' + est[-1] if est else '없음'}, "
+                f"인구이동 대체 표시 {sorted(mv) or '없음'}, 매입자거주지 대체 {sorted(sh) or '없음'}")
+          PY
       - name: 보유 범위 커밋
+        if: steps.real.outputs.incomplete != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -57,4 +113,17 @@ jobs:
             exit 0
           fi
           git commit -m "자동: 실거래 보유 범위 갱신 ($(date -u +%Y-%m-%d))"
+          git pull --rebase origin main   # 수집하는 동안 main 이 앞서갔을 수 있다
           git push
+      - name: 알림 이슈 갱신 (check-updates 실행)
+        if: steps.real.outputs.incomplete != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run check-updates.yml --ref main
+      - name: 오래된 캐시 정리 (최신 2개만 남긴다)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --key molit- --sort created_at --order desc --limit 50 --json id --jq '.[2:][].id' \
+            | xargs -r -n1 gh cache delete || true
