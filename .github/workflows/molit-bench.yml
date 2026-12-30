@@ -1,0 +1,17 @@
+name: molit-bench
+# 국토부 API가 견디는 호출 방식 측정(수동 실행): 연결 재사용, gzip, 동시 실행 수. 결과는 실행 주석으로 남는다.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - env:
+          MOLIT_KEY: ${{ secrets.MOLIT_KEY }}
+        run: python pipeline/molit_bench.py
