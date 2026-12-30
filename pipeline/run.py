@@ -104,7 +104,7 @@ def main():
     # 국토부는 계약월 기준이라 당월도 일부 들어온다(신고기한 30일이라 적다 → 화면에 '잠정' 표시).
     ap.add_argument("--to", dest="end", default=date.today().strftime("%Y-%m"))
     ap.add_argument("--refresh-all", action="store_true", help="캐시를 무시하고 요청 기간 전체를 다시 받는다")
-    ap.add_argument("--workers", type=int, default=8, help="국토부 API 동시 호출 수")
+    ap.add_argument("--workers", type=int, default=6, help="국토부 API 동시 호출 수(연결 재사용 기준 6까지 측정함)")
     ap.add_argument("--budget-minutes", type=float,
                     help=f"국토부 수집 시간 예산. 넘으면 받은 만큼 캐시에 남기고 종료 코드 {EX_INCOMPLETE}로 끝낸다(다음 실행이 이어받는다)")
     a = ap.parse_args()

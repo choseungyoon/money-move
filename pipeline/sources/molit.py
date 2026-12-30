@@ -27,6 +27,10 @@
   - 수집은 두 단계다. prefetch()가 낡았거나 없는 묶음을 병렬로 받아 캐시에 쓰고, fetch()는 캐시만 읽어 집계한다.
     GitHub Actions(미국)에서는 호출 1회가 약 2초라 전 기간(약 9,000회)을 차례로 받으면 5시간이 넘는다
     (2026-10~12 daily-real 이 90분 제한에 걸려 58번 모두 취소됐고, 캐시는 성공해야 저장돼 매번 처음부터 받았다).
+  - 호출은 스레드마다 연결 하나를 열어 두고 다시 쓴다(KeepAlive). 느린 원인은 호출이 아니라 '새 연결'이었다.
+    molit-bench 2026-12-30 (미국 러너): 새 연결 1개씩 = 성공 11/16, 호출당 5.2초, 분당 7회.
+    연결 재사용 1개씩 = 16/16, 0.67초, 분당 60회. 재사용 동시 6개 = 72/72, 0.64초, 분당 302회.
+    새 연결로 8개를 동시에 부르면 6.7분 동안 96번 모두 연결 단계에서 시간 초과였다. gzip 은 지원하지 않는다.
     시간 예산을 넘으면 Incomplete 로 끝내고, 받은 만큼은 캐시에 남아 다음 실행이 이어받는다. 덜 받은 채로 집계하지 않는다.
   - 다시 받을 때마다 이전 응답과 비교한 변경 건수를 molit_changes.csv 에 남긴다(cancel_lag.py가 분석).
   - 출력 CSV는 (ym, code) 묶음 단위로 교체한다. 다시 받은 묶음의 기존 행은 모두 지우고 새로 쓴다.
@@ -35,7 +39,7 @@
     aptSeq(단지 일련번호)는 전월세 응답에만 있고 매매 응답에는 없다(2026-10 molit-probe 확인).
     aptSeq를 쓰면 같은 단지가 매매·전월세에서 서로 다른 단지가 되므로 두 API 모두 조합 키를 쓴다.
 """
-import csv, os, sys, threading, time, urllib.parse, urllib.request
+import csv, http.client, os, random, sys, threading, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -77,6 +81,54 @@ def http_get(url, retries=4):
             if k == retries - 1:
                 raise
             time.sleep(2 ** (k + 1))
+
+
+class KeepAlive:
+    """스레드마다 연결 하나를 열어 두고 다시 쓰는 getter. 호출마다 새 연결을 맺는 http_get 보다 훨씬 빠르고 덜 끊긴다.
+
+    오래 쉰 연결은 서버가 닫는다. 다시 쓰던 연결에서 난 첫 실패는 곧바로 새 연결로 한 번 더 해 보고(재시도로 세지 않음),
+    그래도 실패하면 간격을 늘려 가며 재시도한다. 간격에는 무작위 값을 더해 여러 스레드가 한꺼번에 다시 몰리지 않게 한다.
+    http.client 는 프록시 환경변수를 보지 않으므로 프록시가 필요한 곳에서는 http_get 을 쓴다(default_getter).
+    """
+
+    def __init__(self, timeout=30, retries=4, connect=http.client.HTTPSConnection, sleep=time.sleep):
+        self.timeout, self.retries, self.connect, self.sleep = timeout, retries, connect, sleep
+        self.local = threading.local()
+
+    def _once(self, u):
+        conn = getattr(self.local, "conn", None)
+        reused = conn is not None
+        try:
+            if conn is None:
+                conn = self.local.conn = self.connect(u.netloc, timeout=self.timeout)
+            conn.request("GET", f"{u.path}?{u.query}")
+            r = conn.getresponse()
+            body = r.read()
+            if r.status != 200:
+                raise OSError(f"HTTP {r.status}")
+            return body
+        except Exception:
+            self.local.conn = None
+            if conn is not None:
+                conn.close()
+            if reused:  # 서버가 닫은 연결이었을 수 있다: 새 연결로 바로 한 번 더
+                return self._once(u)
+            raise
+
+    def __call__(self, url):
+        u = urllib.parse.urlsplit(url)
+        for k in range(self.retries):
+            try:
+                return self._once(u)
+            except Exception:
+                if k == self.retries - 1:
+                    raise
+                self.sleep(2 ** (k + 1) + random.random())
+
+
+def default_getter():
+    proxied = any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy"))
+    return http_get if proxied else KeepAlive()
 
 
 class ApiError(RuntimeError):
@@ -183,8 +235,9 @@ class Client:
     다시 받을 때는 모든 페이지를 교체하고, 건수가 줄어 남는 옛 페이지 파일은 지운다.
     """
 
-    def __init__(self, key, cache_dir=None, policy=NEVER_EXPIRE, force_months=(), getter=http_get, change_log=None):
-        self.key, self.cache_dir, self.policy, self.force, self.get = key, cache_dir, policy, set(force_months), getter
+    def __init__(self, key, cache_dir=None, policy=NEVER_EXPIRE, force_months=(), getter=None, change_log=None):
+        self.key, self.cache_dir, self.policy, self.force = key, cache_dir, policy, set(force_months)
+        self.get = getter or default_getter()
         self.change_log = change_log
         self.calls = self.cache_hits = 0
         self._lock = threading.Lock()  # prefetch 가 여러 스레드에서 부른다: 횟수와 변경 기록 파일을 지킨다
@@ -354,7 +407,7 @@ def units(codes, months):
     return list(seen)
 
 
-def prefetch(client, codes, months, workers=8, budget_sec=None, clock=time.monotonic, log=sys.stderr):
+def prefetch(client, codes, months, workers=6, budget_sec=None, clock=time.monotonic, log=sys.stderr):
     """낡았거나 없는 묶음을 병렬로 받아 캐시에 쓴다. 그 뒤 fetch()는 캐시만 읽는다.
 
     반환: {"todo": 받아야 했던 묶음 수, "done": 받은 수}

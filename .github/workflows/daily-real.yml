@@ -6,7 +6,8 @@ name: daily-real
 #  - 캐시는 성공·실패·미완료에 상관없이 저장한다(restore 와 save 를 나눴다).
 #    예전에는 성공해야만 저장됐다. 미국 러너에서는 호출 1회가 약 2초라 전 기간(약 9,000회)을 차례로 받으면
 #    5시간이 넘는데 제한은 90분이었다. 그래서 2026-10~12 에 58번 모두 취소됐고 매번 빈 캐시에서 다시 시작했다.
-#    지금은 병렬로 받고(--workers), 시간 예산(--budget-minutes)을 넘으면 받은 만큼 저장한 뒤 다음 실행이 이어받는다.
+#    지금은 연결을 재사용하며 병렬로 받고(--workers, 측정상 6개에서 분당 약 300회), 시간 예산(--budget-minutes)을
+#    넘으면 받은 만큼 저장한 뒤 다음 실행이 이어받는다.
 #    덜 받은 채로는 집계·커밋하지 않는다(run.py 종료 코드 75).
 #  - 캐시 키는 실행마다 새로 만든다(같은 키는 덮어쓸 수 없다). 오래된 캐시는 마지막 단계에서 지운다.
 #  - R-ONE·MDIS 원자료는 커밋되지 않으므로 커밋된 집계(data/reb, data/mdis)를 쓴다(run.py 가 알아서 고른다).
@@ -32,7 +33,7 @@ on:
       workers:
         description: "국토부 API 동시 호출 수"
         required: false
-        default: "8"
+        default: "6"
 
 permissions:
   contents: write
@@ -66,7 +67,7 @@ jobs:
         run: |
           set +e
           python pipeline/run.py real --from "${{ github.event.inputs.from || '2023-01' }}" \
-            --budget-minutes "${{ github.event.inputs.budget || '75' }}" --workers "${{ github.event.inputs.workers || '8' }}"
+            --budget-minutes "${{ github.event.inputs.budget || '75' }}" --workers "${{ github.event.inputs.workers || '6' }}"
           code=$?
           if [ "$code" -eq 75 ]; then
             echo "incomplete=true" >> "$GITHUB_OUTPUT"

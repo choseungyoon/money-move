@@ -192,3 +192,76 @@ class PrefetchTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "수집 실패 1묶음.*AptRent 11650 2026-08"):
                 molit.prefetch(self.client(d, getter), ["11680", "11650"], self.MONTHS, workers=4, log=io.StringIO())
             self.assertEqual(len([f for _, _, fs in os.walk(d) for f in fs if f.endswith(".xml")]), 7)
+
+
+class FakeConn:
+    """http.client.HTTPSConnection 흉내. script 의 항목을 차례로 쓴다: bytes 는 200 응답, int 는 그 상태 코드, 예외는 던진다."""
+    made = []
+
+    def __init__(self, host, timeout=None):
+        self.host, self.closed, self.requests = host, False, []
+        FakeConn.made.append(self)
+
+    def request(self, method, target):
+        self.requests.append(target)
+        step = FakeConn.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        self.step = step
+
+    def getresponse(self):
+        step = self.step
+
+        class R:
+            status = step if isinstance(step, int) else 200
+
+            def read(self):
+                return b"" if isinstance(step, int) else step
+        return R()
+
+    def close(self):
+        self.closed = True
+
+
+class KeepAliveTest(unittest.TestCase):
+    URL = "https://apis.data.go.kr/1613000/X/getY?serviceKey=K&LAWD_CD=11680"
+
+    def getter(self, script, retries=4):
+        FakeConn.made, FakeConn.script, self.slept = [], list(script), []
+        return molit.KeepAlive(retries=retries, connect=FakeConn, sleep=self.slept.append)
+
+    def test_reuses_one_connection_per_thread(self):
+        g = self.getter([b"a", b"b", b"c"])
+        self.assertEqual([g(self.URL) for _ in range(3)], [b"a", b"b", b"c"])
+        self.assertEqual(len(FakeConn.made), 1)
+        self.assertEqual(FakeConn.made[0].requests[0], "/1613000/X/getY?serviceKey=K&LAWD_CD=11680")
+
+    def test_stale_reused_connection_reconnects_without_waiting(self):
+        # 오래 쉰 연결은 서버가 닫는다: 기다리지 않고 새 연결로 한 번 더
+        g = self.getter([b"a", ConnectionResetError("closed"), b"b"])
+        self.assertEqual((g(self.URL), g(self.URL)), (b"a", b"b"))
+        self.assertEqual(len(FakeConn.made), 2)
+        self.assertTrue(FakeConn.made[0].closed)
+        self.assertEqual(self.slept, [])
+
+    def test_fresh_connection_failure_backs_off_then_succeeds(self):
+        g = self.getter([TimeoutError("timed out"), 500, b"ok"])
+        self.assertEqual(g(self.URL), b"ok")
+        self.assertEqual(len(self.slept), 2)
+        self.assertTrue(2 <= self.slept[0] < 3 and 4 <= self.slept[1] < 5)  # 2초, 4초 + 무작위 1초 미만
+
+    def test_gives_up_after_retries_and_leaves_no_open_connection(self):
+        g = self.getter([TimeoutError("timed out")] * 3, retries=3)
+        with self.assertRaises(TimeoutError):
+            g(self.URL)
+        self.assertTrue(all(c.closed for c in FakeConn.made))
+
+    def test_proxy_environment_falls_back_to_urllib(self):
+        old = {k: os.environ.pop(k, None) for k in ("HTTPS_PROXY", "https_proxy")}
+        try:
+            self.assertIsInstance(molit.default_getter(), molit.KeepAlive)
+            os.environ["HTTPS_PROXY"] = "http://proxy:3128"
+            self.assertIs(molit.default_getter(), molit.http_get)
+        finally:
+            os.environ.pop("HTTPS_PROXY", None)
+            os.environ.update({k: v for k, v in old.items() if v is not None})
