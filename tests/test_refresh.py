@@ -265,3 +265,35 @@ class KeepAliveTest(unittest.TestCase):
         finally:
             os.environ.pop("HTTPS_PROXY", None)
             os.environ.update({k: v for k, v in old.items() if v is not None})
+
+
+class PrefetchGiveUpTest(unittest.TestCase):
+    CODES, MONTHS = ["11680", "11650", "11710"], ["2026-05", "2026-06", "2026-07", "2026-08"]  # 24묶음
+
+    def client(self, d, getter):
+        return molit.Client("K", cache_dir=d, policy=molit.RefreshPolicy(now=NOW), getter=getter)
+
+    def test_unreachable_api_gives_up_early(self):
+        """API에 닿지 않으면 남은 묶음을 재시도하느라 시간을 쓰지 않는다(2026-12-30 에는 77분을 썼다)."""
+        calls = []
+
+        def getter(url):
+            calls.append(url)
+            raise TimeoutError("timed out")
+
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(RuntimeError, "수집 실패 5묶음.*19묶음은 시도하지 않음"):
+                molit.prefetch(self.client(d, getter), self.CODES, self.MONTHS, workers=1, max_errors=5, log=io.StringIO())
+            self.assertEqual(len(calls), 5)
+
+    def test_mostly_working_api_keeps_filling_cache(self):
+        """받는 쪽이 더 많으면 실패가 쌓여도 멈추지 않는다: 다음 실행은 실패한 묶음만 받으면 된다."""
+        def getter(url):
+            if "AptRent" in url and "LAWD_CD=11650" in url:
+                raise OSError("HTTP Error 500")
+            return xml([])
+
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(RuntimeError, r"수집 실패 4묶음\(받은 20묶음은 캐시에 남음\)"):
+                molit.prefetch(self.client(d, getter), self.CODES, self.MONTHS, workers=1, max_errors=2, log=io.StringIO())
+            self.assertEqual(len([f for _, _, fs in os.walk(d) for f in fs if f.endswith(".xml")]), 20)

@@ -28,9 +28,12 @@
     GitHub Actions(미국)에서는 호출 1회가 약 2초라 전 기간(약 9,000회)을 차례로 받으면 5시간이 넘는다
     (2026-10~12 daily-real 이 90분 제한에 걸려 58번 모두 취소됐고, 캐시는 성공해야 저장돼 매번 처음부터 받았다).
   - 호출은 스레드마다 연결 하나를 열어 두고 다시 쓴다(KeepAlive). 느린 원인은 호출이 아니라 '새 연결'이었다.
-    molit-bench 2026-12-30 (미국 러너): 새 연결 1개씩 = 성공 11/16, 호출당 5.2초, 분당 7회.
-    연결 재사용 1개씩 = 16/16, 0.67초, 분당 60회. 재사용 동시 6개 = 72/72, 0.64초, 분당 302회.
-    새 연결로 8개를 동시에 부르면 6.7분 동안 96번 모두 연결 단계에서 시간 초과였다. gzip 은 지원하지 않는다.
+    실제 실행(미국 러너): 새 연결로 차례로 = 호출당 약 2.1초(2026-10~12, 90분에 2,300~2,600회).
+    연결 재사용 + 동시 6개 = 9,213회에 8.3분(2026-12-31 전 기간 첫 수집), 매일 실행은 672묶음에 50초.
+    gzip 은 지원하지 않는다.
+  - 2026-12-30 07:30~09:16 UTC 에는 러너에서 API에 거의 닿지 않았다(연결 시간 초과). 같은 코드가 18시간 뒤에는
+    정상이었으므로 코드 밖 원인이고, 러너 IP 때문인지 그 시간대 장애인지는 가리지 못했다.
+    그때 잰 molit-bench 값(새 연결 5.2초·31% 끊김)은 불안정한 시간대의 값이라 평소보다 나쁘다.
     시간 예산을 넘으면 Incomplete 로 끝내고, 받은 만큼은 캐시에 남아 다음 실행이 이어받는다. 덜 받은 채로 집계하지 않는다.
   - 다시 받을 때마다 이전 응답과 비교한 변경 건수를 molit_changes.csv 에 남긴다(cancel_lag.py가 분석).
   - 출력 CSV는 (ym, code) 묶음 단위로 교체한다. 다시 받은 묶음의 기존 행은 모두 지우고 새로 쓴다.
@@ -407,12 +410,15 @@ def units(codes, months):
     return list(seen)
 
 
-def prefetch(client, codes, months, workers=6, budget_sec=None, clock=time.monotonic, log=sys.stderr):
+def prefetch(client, codes, months, workers=6, budget_sec=None, max_errors=24, clock=time.monotonic, log=sys.stderr):
     """낡았거나 없는 묶음을 병렬로 받아 캐시에 쓴다. 그 뒤 fetch()는 캐시만 읽는다.
 
     반환: {"todo": 받아야 했던 묶음 수, "done": 받은 수}
     예외: 시간 예산(budget_sec)을 넘겨 남은 묶음이 있으면 Incomplete,
           한도 초과·키 문제(ApiError.fatal)면 남은 묶음을 건너뛰고 그 오류, 그 밖의 오류는 끝까지 돈 뒤 첫 오류.
+          실패가 max_errors 묶음에 이르고 받은 묶음보다 많으면 API에 닿지 않는 것으로 보고 남은 묶음을 건너뛴다
+          (2026-12-30: 한 번도 연결되지 않는데 204묶음을 재시도하느라 77분을 쓰고서야 실패했다).
+          받는 쪽이 더 많으면 멈추지 않는다: 캐시를 채워 두면 다음 실행은 실패한 묶음만 받으면 된다.
     어느 경우든 받은 묶음은 캐시에 남는다.
     """
     todo = [u for u in units(codes, months) if client.stale(*u)]
@@ -431,10 +437,10 @@ def prefetch(client, codes, months, workers=6, budget_sec=None, clock=time.monot
             for _ in client.items(*u):  # 끝까지 읽어야 받아서 캐시에 쓴다
                 pass
         except Exception as e:  # noqa: BLE001 - 한 묶음의 실패가 다른 묶음의 진행을 버리지 않게 모은다
-            if getattr(e, "fatal", False):
-                stop.set()
             with lock:
                 errors.append((u, e))
+                if getattr(e, "fatal", False) or (len(errors) >= max_errors and len(errors) > done[0]):
+                    stop.set()
             return
         with lock:
             done[0] += 1
@@ -451,7 +457,8 @@ def prefetch(client, codes, months, workers=6, budget_sec=None, clock=time.monot
         raise fatal[0]
     if errors:
         (path, lawd, ym), e = errors[0]
-        raise RuntimeError(f"국토부 수집 실패 {len(errors)}묶음(받은 {done[0]}묶음은 캐시에 남음). "
+        raise RuntimeError(f"국토부 수집 실패 {len(errors)}묶음(받은 {done[0]}묶음은 캐시에 남음"
+                           + (f", 거의 다 실패해 {left[0]}묶음은 시도하지 않음" if left[0] else "") + "). "
                            f"첫 오류: {path.split('/')[0]} {lawd} {ym}: {type(e).__name__}: {e}") from e
     if left[0]:
         raise Incomplete(f"{len(todo)}묶음 중 {done[0]}묶음을 받고 {left[0]}묶음이 남았습니다(시간 예산 {budget_sec / 60:.0f}분).")
